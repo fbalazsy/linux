@@ -205,6 +205,13 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
     tunneled += block(dcp, 'static int dcp_typec_unplug(')
+    tunneled += '''
+#ifndef DCP_HYBRID_SETTLE_MS
+#define DCP_HYBRID_SETTLE_MS 3000
+#endif
+static int __attribute__((unused)) dcp_fixed_output_select(struct apple_dcp *d) { (void)d; return 0; }
+static void __attribute__((unused)) dcp_fabric_hybrid_kick(struct apple_dcp *d, unsigned int ms) { (void)d; (void)ms; }
+'''
     hpd_low = apple_function(ROOT, 'dcp_typec_hpd_low_locked')
     if hpd_low:
         tunneled += '\n' + hpd_low

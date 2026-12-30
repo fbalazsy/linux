@@ -4226,6 +4226,16 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	int ret = 0;
 
 	mutex_lock(&dcp->hpd_mutex);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down) ||
+	    dcp_hib_tx_gated(dcp)) {
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
+	if (!dcp_is_typec_output(dcp) &&
+	    (dcp->fixed_phy_off || dcp->hib_fixed_phy_off)) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		ret = -ENODEV;
@@ -4378,6 +4388,16 @@ irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
+	ret = dcp_fabric_desktop_hdmi_select(dcp, false);
+	if (ret == -EBUSY) {
+		dev_info(dcp->dev, "HDMI display waits: its pipeline drives a Type-C display\n");
+		dcp_fabric_hybrid_kick(dcp, 1000);
+		return IRQ_HANDLED;
+	}
+	if (ret) {
+		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
+		return IRQ_HANDLED;
+	}
 	dcp_dptx_connect(dcp, 0);
 	return IRQ_HANDLED;
 }
@@ -5971,17 +5991,43 @@ static int dcp_desktop_start_ext_ep(struct apple_dcp *dcp, u32 map, u32 endpoint
  * connect to dcp_enable_dp2hdmi_hpd() once the processor is up and to the HPD
  * interrupt, so the start does not hold the display driver back by that wait.
  */
+VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
 static void dcp_start_desktop_ext_link(struct apple_dcp *dcp)
 {
-	int ret;
+	int hpd, ret;
 
 	if (!dptx_service_available(&dcp->dptxport[0]) ||
-	    !(dcp->fixed_phy || dcp->active_typec_route))
+	    !(dcp->fixed_phy || READ_ONCE(dcp->active_typec_route)))
 		return;
-	if (!dcp->active_typec_route && dcp->hdmi_hpd &&
-	    !gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
-		dev_dbg(dcp->dev, "no HDMI sink at startup: no DPTX link yet\n");
-		return;
+	if (!READ_ONCE(dcp->active_typec_route)) {
+		if (READ_ONCE(dcp->hdmi_yielded))
+			return;
+		if (dcp->hdmi_hpd) {
+			hpd = dcp_fixed_hdmi_hpd_level(dcp);
+			if (hpd <= 0) {
+				if (hpd < 0)
+					dev_warn(dcp->dev,
+						 "%s: failed to read DP2HDMI HPD: %d\n",
+						 __func__, hpd);
+				else
+					dev_dbg(dcp->dev,
+						"no HDMI sink at startup: no DPTX link yet\n");
+				return;
+			}
+		}
+		ret = dcp_fabric_desktop_hdmi_select(dcp, false);
+		if (ret) {
+			if (ret != -EBUSY)
+				dev_warn(dcp->dev,
+					 "could not select the HDMI output at startup: %d\n",
+					 ret);
+			return;
+		}
 	}
 	ret = dcp_dptx_connect(dcp, 0);
 	if (ret)
@@ -7137,12 +7183,6 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
 	.sample = dcp_resume_sample,
 };
 
-VISIBLE_IF_KUNIT int dcp_fixed_hdmi_hpd_level(struct apple_dcp *dcp)
-{
-	KUNIT_STATIC_STUB_REDIRECT(dcp_fixed_hdmi_hpd_level, dcp);
-	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
-}
-
 #define DCP_HDMI_CONNECT_RETRIES	3
 #define DCP_HDMI_CONNECT_RETRY_MS	2000
 
@@ -7258,10 +7298,12 @@ void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 
 	if (hpd > 0 && !READ_ONCE(dcp->hdmi_yielded)) {
 		dcp_boot_scanout_clear_unplugged(dcp);
-		ret = dcp_dptx_connect(dcp, 0);
+		ret = dcp_fabric_desktop_hdmi_select(dcp, false);
+		if (!ret)
+			ret = dcp_dptx_connect(dcp, 0);
 		if (!ret) {
 			dcp_hdmi_connect_retry_cancel(dcp);
-		} else {
+		} else if (ret != -EBUSY) {
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
 			if (ret == -ETIMEDOUT)
 				dcp_hdmi_connect_retry_schedule(dcp);
@@ -7708,7 +7750,8 @@ int dcp_poweron(struct platform_device *pdev)
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
 		/* A yielded hybrid is about to take a Type-C display. */
-		if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+		if (connected && !READ_ONCE(dcp->hdmi_yielded) &&
+		    !dcp_fabric_desktop_hdmi_select(dcp, true)) {
 			/* The converter may blink HPD as it powers up now. */
 			dcp_hdmi_powered_on(dcp);
 			dcp_dptx_connect(dcp, 0);

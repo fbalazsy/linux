@@ -3887,6 +3887,75 @@ static void fabric_hdmi_hpd_retrain_test(struct kunit *test)
 			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, true));
 }
 
+struct desktop_fixed_fake {
+	unsigned int phy_restores;
+	unsigned int mux_selects;
+	int mux_ret;
+};
+
+static void desktop_fixed_restore_phy(void *ctx)
+{
+	struct desktop_fixed_fake *f = ctx;
+
+	f->phy_restores++;
+}
+
+static int desktop_fixed_select_mux(void *ctx)
+{
+	struct desktop_fixed_fake *f = ctx;
+
+	f->mux_selects++;
+	return f->mux_ret;
+}
+
+static const struct dcp_fabric_fixed_ops desktop_fixed_fake_ops = {
+	.restore_phy = desktop_fixed_restore_phy,
+	.select_mux = desktop_fixed_select_mux,
+};
+
+static void fabric_desktop_hybrid_hdmi_return_test(struct kunit *test)
+{
+	struct desktop_fixed_fake f = {};
+
+	/*
+	 * Idle yielded hybrid returns to HDMI once Type-C fits one pipe on its
+	 * own processor (PBP) or dropped HPD, or when HDMI-first policy takes over.
+	 */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_hybrid_idle_return(true, false, false, false, true, false));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_hybrid_idle_return(true, false, false, false, false, true));
+
+	/* Not yielded, active Type-C route, SAFE transition, or starved Type-C first. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hybrid_idle_return(false, false, false, false, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hybrid_idle_return(true, true, false, false, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hybrid_idle_return(true, false, true, false, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hybrid_idle_return(true, false, false, true, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hybrid_idle_return(true, false, false, false, true, true));
+
+	/*
+	 * A desktop hybrid parked on a Type-C PHY while yielded restores both
+	 * its fixed PHY/DPTX target and its fixed crossbar before DPTX connect.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_run_fixed(true, false, true, &desktop_fixed_fake_ops, &f),
+			0);
+	KUNIT_EXPECT_EQ(test, f.phy_restores, 1U);
+	KUNIT_EXPECT_EQ(test, f.mux_selects, 1U);
+
+	/* Borrowed by an active Type-C route: fixed output must not disturb it. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_run_fixed(true, true, true, &desktop_fixed_fake_ops, &f),
+			0);
+	KUNIT_EXPECT_EQ(test, f.phy_restores, 1U);
+	KUNIT_EXPECT_EQ(test, f.mux_selects, 1U);
+}
+
 static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
@@ -3967,6 +4036,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_sink_irq_revoked_test),
 	KUNIT_CASE(fabric_reconnect_error_test),
 	KUNIT_CASE(fabric_hdmi_hpd_retrain_test),
+	KUNIT_CASE(fabric_desktop_hybrid_hdmi_return_test),
 	{}
 };
 

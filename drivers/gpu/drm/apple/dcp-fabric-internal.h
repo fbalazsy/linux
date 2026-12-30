@@ -198,6 +198,8 @@ int dcp_follow_release(struct apple_dcp_typec_route *route);
 bool dcp_follow_owned(struct apple_dcp_typec_route *route);
 int dcp_follow_activate(struct apple_dcp_typec_route *route,
 			struct dcp_typec_follow_slot *slot);
+bool dcp_typec_follow_lock(bool handoff);
+void dcp_typec_follow_unlock(bool handoff);
 
 /* dcp-fabric-tunnel.c */
 int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
@@ -224,7 +226,9 @@ void dcp_tb_clear_owner_locked(struct apple_dcp_typec_port *port,
 			       struct apple_dcp_typec_route **slot);
 
 /* dcp-fabric-hdmi.c */
+#define DCP_HYBRID_SETTLE_MS	3000
 bool dcp_typec_hybrid_first(void);
+int dcp_fixed_output_select(struct apple_dcp *dcp);
 bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp);
 enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
 int dcp_hdmi_hpd_value(struct apple_dcp *dcp);

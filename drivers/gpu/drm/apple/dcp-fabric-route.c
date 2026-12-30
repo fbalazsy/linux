@@ -1101,8 +1101,12 @@ static int dcp_typec_hpd_low_locked(struct apple_dcp_typec_port *port)
 
 		/* The hybrid went back to a live HDMI display. */
 		if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
-		    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-			dcp_dptx_connect(dcp, 0);
+		    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+			if (!dcp_fixed_output_select(dcp))
+				dcp_dptx_connect(dcp, 0);
+		} else if (READ_ONCE(dcp->hdmi_yielded)) {
+			dcp_fabric_hybrid_kick(dcp, DCP_HYBRID_SETTLE_MS);
+		}
 		dcp_typec_pipeline_freed();
 	}
 	return 0;
@@ -1398,7 +1402,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			port->owner = NULL;
 
 			if (dcp->hdmi_hpd && dcp->active &&
-			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+			    gpiod_get_value_cansleep(dcp->hdmi_hpd) &&
+			    !dcp_fixed_output_select(dcp))
 				dcp_dptx_connect(dcp, 0);
 			dcp_typec_pipeline_freed();
 		} else if (was_counted && dcp_typec_keep_order()) {
@@ -1646,7 +1651,7 @@ struct dcp_typec_follow_context {
 #define DCP_FOLLOW_LOCK_MS	3000
 
 /* This tree serializes Thunderbolt handoffs under the fabric lock too. */
-static bool dcp_typec_follow_lock(bool handoff)
+bool dcp_typec_follow_lock(bool handoff)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(DCP_FOLLOW_LOCK_MS);
 
@@ -1659,7 +1664,7 @@ static bool dcp_typec_follow_lock(bool handoff)
 	}
 }
 
-static void dcp_typec_follow_unlock(bool handoff)
+void dcp_typec_follow_unlock(bool handoff)
 {
 	mutex_unlock(&dcp_typec_fabric_lock);
 }

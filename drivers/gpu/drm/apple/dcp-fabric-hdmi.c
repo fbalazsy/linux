@@ -21,7 +21,6 @@
 #include "dcp-internal.h"
 
 static void dcp_fabric_hybrid_policy_changed(void);
-static int dcp_fixed_output_select(struct apple_dcp *dcp);
 static int dcp_hdmi_read_hpd(void *ctx);
 static bool dcp_typec_hdmi_reclaim(struct apple_dcp *dcp);
 
@@ -268,7 +267,8 @@ static bool dcp_typec_move_off_hybrid_locked(struct apple_dcp_typec_port *port,
 	}
 	port->owner = to;
 	dcp_typec_port_attach(port);
-	if (to != owner && hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0)
+	if (to != owner && hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0 &&
+	    !dcp_fixed_output_select(hyb))
 		dcp_dptx_connect(hyb, 0);
 	return to != owner;
 }
@@ -744,6 +744,8 @@ static void dcp_fixed_restore_phy(void *ctx)
 
 	dcp->phy = dcp->fixed_phy;
 	dcp->dptx_phy = dcp->fixed_dptx_phy;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->fixed_route_selected)
+		WRITE_ONCE(dcp->xbar, dcp->fixed_xbar);
 }
 
 static int dcp_fixed_select_mux(void *ctx)
@@ -764,12 +766,41 @@ static const struct dcp_fabric_fixed_ops dcp_fixed_ops = {
 	.select_mux = dcp_fixed_select_mux,
 };
 
-static int dcp_fixed_output_select(struct apple_dcp *dcp)
+int dcp_fixed_output_select(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	return dcp_fabric_run_fixed(!!dcp->fixed_phy, !!dcp->active_typec_route,
 				    dcp->fixed_xbar && !dcp->fixed_route_selected,
 				    &dcp_fixed_ops, dcp);
+}
+
+/*
+ * Desktop 26.x fixed HDMI output: deactivating a Type-C route while HDMI HPD is
+ * low or yielded parks the hybrid on a Type-C PHY with its crossbar cleared
+ * (dcp_typec_route_deactivate()). Restore the fixed HDMI PHY, DPTX target, and
+ * crossbar under the fabric lock before opening the DPTX link.
+ */
+int dcp_fabric_desktop_hdmi_select(struct apple_dcp *dcp, bool from_modeset)
+{
+	int ret;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP || !dcp->fixed_phy)
+		return 0;
+	if (from_modeset) {
+		if (!dcp_typec_follow_lock(false))
+			return -EBUSY;
+	} else {
+		mutex_lock(&dcp_typec_fabric_lock);
+	}
+	if (READ_ONCE(dcp->active_typec_route) || READ_ONCE(dcp->hdmi_yielded))
+		ret = -EBUSY;
+	else
+		ret = dcp_fixed_output_select(dcp);
+	if (from_modeset)
+		dcp_typec_follow_unlock(false);
+	else
+		mutex_unlock(&dcp_typec_fabric_lock);
+	return ret;
 }
 
 void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp)
@@ -1146,7 +1177,8 @@ int dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 	    atomic_read(&dcp->hdmi_connect_retry_gen) !=
 	    READ_ONCE(dcp->hdmi_connect_retry_epoch))
 		return -ECANCELED;
-	if (dcp->active_typec_route || gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0) {
+	if (dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded) ||
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0) {
 		dev_info(dcp->dev, "display retry: the HDMI port has no display any more\n");
 		return -ENODEV;
 	}
@@ -1181,7 +1213,6 @@ static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {
 	.connect_fixed = dcp_hdmi_connect_fixed,
 };
 
-#define DCP_HYBRID_SETTLE_MS	3000
 #define DCP_HYBRID_COOLDOWN_MS	10000
 
 
@@ -1316,7 +1347,8 @@ void dcp_hybrid_work(struct work_struct *work)
 			port->owner = NULL;
 			port->typec_yielded = true;
 			WRITE_ONCE(hyb->peer_starved, false);
-			if (!dcp_dptx_disconnect(hyb, 0))
+			if (!dcp_dptx_disconnect(hyb, 0) &&
+			    !dcp_fixed_output_select(hyb))
 				dcp_dptx_connect(hyb, 0);
 			dcp_hybrid_moved = jiffies ?: 1;
 			return;
@@ -1348,6 +1380,42 @@ void dcp_hybrid_work(struct work_struct *work)
 				 dcp_hybrid_fails);
 		dcp_hybrid_moved = jiffies ?: 1;
 		return;
+	}
+
+	/*
+	 * Release a yielded hybrid that is now idle because every Type-C port
+	 * wired to it either fits one pipe on its own processor (for example
+	 * picture-by-picture) or has dropped its sink HPD.
+	 */
+	list_for_each_entry(port, &dcp_typec_ports, link) {
+		struct apple_dcp *hyb = dcp_typec_port_hybrid(port);
+		struct apple_dcp_typec_port *p;
+		bool port_safe_pending = false;
+		bool other_starved = false;
+
+		if (!hyb || !READ_ONCE(hyb->hdmi_yielded))
+			continue;
+		list_for_each_entry(p, &dcp_typec_ports, link) {
+			if (dcp_typec_port_hybrid(p) != hyb)
+				continue;
+			if (p->safe_pending)
+				port_safe_pending = true;
+			if (p->owner && !p->owner->tunnel && p->owner->dcp != hyb &&
+			    READ_ONCE(p->owner->dcp->peer_starved) &&
+			    dcp_hybrid_fails < DCP_HYBRID_MAX_FAILS)
+				other_starved = true;
+		}
+		if (!dcp_hdmi_hybrid_idle_return(true, !!hyb->active_typec_route,
+						 dcp_typec_safe_held(hyb),
+						 port_safe_pending, typec_first,
+						 other_starved))
+			continue;
+		dev_info(hyb->dev, "idle hybrid goes back to the HDMI display\n");
+		WRITE_ONCE(hyb->hdmi_yielded, false);
+		if (hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0 &&
+		    !READ_ONCE(hyb->dptxport[0].connected) &&
+		    !dcp_fixed_output_select(hyb))
+			dcp_dptx_connect(hyb, 0);
 	}
 }
 

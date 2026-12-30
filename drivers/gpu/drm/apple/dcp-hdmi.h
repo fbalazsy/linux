@@ -280,4 +280,22 @@ static inline bool dcp_hdmi_hpd_retrain_needed(bool was_connected,
 	       fixed_connected && !typec_borrowed;
 }
 
+/*
+ * Desktop 26.x hybrid pipeline that earlier yielded its fixed HDMI output to a
+ * two-pipe Type-C display: once the hybrid no longer drives a Type-C route, is
+ * not held across a TYPEC_STATE_SAFE transition, and no Type-C port wired to it
+ * still needs it for a two-pipe mode under typec_hybrid_first, the yield is
+ * over and an attached HDMI sink can take its pipeline back.
+ */
+static inline bool dcp_hdmi_hybrid_idle_return(bool hdmi_yielded,
+					       bool active_typec_route,
+					       bool safe_held,
+					       bool port_safe_pending,
+					       bool typec_first,
+					       bool other_starved)
+{
+	return hdmi_yielded && !active_typec_route && !safe_held &&
+	       !port_safe_pending && !(typec_first && other_starved);
+}
+
 #endif /* __APPLE_DCP_HDMI_H__ */

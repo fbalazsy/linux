@@ -1215,6 +1215,197 @@ static void dcp_t6041_refused_sleep_starts_externals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_t6041_restart.step_starts, 0);
 }
 
+struct dcp_t6041_ext_link_test_ctx {
+	struct apple_dcp *dcp;
+	int hpd_level;
+	int mux_ret;
+	int selected_state;
+	unsigned int mux_select_calls;
+	unsigned int connect_calls;
+	u32 last_connect_port;
+	bool connect_saw_fixed_leg;
+};
+
+static int dcp_t6041_ext_link_mux_set(struct mux_control *mux, int state)
+{
+	struct dcp_t6041_ext_link_test_ctx **priv = mux_chip_priv(mux->chip);
+	struct dcp_t6041_ext_link_test_ctx *ctx = *priv;
+
+	if (state >= 0) {
+		ctx->mux_select_calls++;
+		if (ctx->mux_ret)
+			return ctx->mux_ret;
+	}
+	ctx->selected_state = state;
+	return 0;
+}
+
+static const struct mux_control_ops dcp_t6041_ext_link_mux_ops = {
+	.set = dcp_t6041_ext_link_mux_set,
+};
+
+static int dcp_t6041_ext_link_hpd_stub(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_t6041_ext_link_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	return ctx->hpd_level;
+}
+
+static int dcp_t6041_ext_link_connect_stub(struct apple_dcp *dcp, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_t6041_ext_link_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->connect_calls++;
+	ctx->last_connect_port = port;
+	ctx->connect_saw_fixed_leg = dcp->phy == dcp->fixed_phy &&
+				     dcp->dptx_phy == dcp->fixed_dptx_phy &&
+				     READ_ONCE(dcp->xbar) == dcp->fixed_xbar &&
+				     dcp->fixed_route_selected &&
+				     ctx->selected_state == (int)dcp->fixed_mux_index;
+	return 0;
+}
+
+static void dcp_t6041_ext_link_cleanup(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	if (dcp->fixed_route_selected && dcp->fixed_xbar) {
+		mux_control_deselect(dcp->fixed_xbar);
+		dcp->fixed_route_selected = false;
+	}
+}
+
+/*
+ * Verify dcp_start_desktop_ext_link() on a desktop 26.x hybrid pipeline across
+ * startup and cold-hibernation relink:
+ * - When !active_typec_route && hdmi_hpd && hdmi_yielded, it stays disconnected
+ *   and leaves the hybrid mux unselected.
+ * - When !active_typec_route && hdmi_hpd && !hdmi_yielded, it selects the fixed
+ *   HDMI PHY, DPTX target, and crossbar mux before connecting DPTX port 0.
+ * - When active_typec_route is set, it connects the Type-C route without
+ *   disturbing its PHY or crossbar.
+ */
+static void dcp_t6041_desktop_ext_link_hybrid_hdmi(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-desktop-ext-link");
+	struct dcp_t6041_ext_link_test_ctx *ctx, **priv;
+	struct apple_dcp_typec_route *typec_route;
+	struct mux_control *typec_xbar;
+	struct mux_chip *mux_chip;
+	struct apple_dcp *dcp;
+	struct phy *fixed_phy = (struct phy *)0x10;
+	struct phy *typec_phy = (struct phy *)0x20;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	typec_route = kunit_kzalloc(test, sizeof(*typec_route), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, typec_route);
+	typec_xbar = kunit_kzalloc(test, sizeof(*typec_xbar), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, typec_xbar);
+
+	mux_chip = devm_mux_chip_alloc(dev, 1, sizeof(*priv));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mux_chip);
+	priv = mux_chip_priv(mux_chip);
+	*priv = ctx;
+	mux_chip->ops = &dcp_t6041_ext_link_mux_ops;
+	mux_chip->mux[0].states = 9;
+	mux_chip->mux[0].idle_state = MUX_IDLE_DISCONNECT;
+	KUNIT_ASSERT_EQ(test, devm_mux_chip_register(dev, mux_chip), 0);
+
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->fixed_phy = fixed_phy;
+	dcp->fixed_dptx_phy = 3;
+	dcp->fixed_xbar = &mux_chip->mux[0];
+	dcp->fixed_mux_index = 4;
+	/* Start parked on a Type-C PHY with the fixed HDMI crossbar unselected. */
+	dcp->phy = typec_phy;
+	dcp->dptx_phy = 0;
+	dcp->xbar = NULL;
+	dcp->fixed_route_selected = false;
+	dcp->dptxport[0].enabled = true;
+
+	ctx->dcp = dcp;
+	ctx->selected_state = MUX_IDLE_DISCONNECT;
+	test->priv = ctx;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dcp_t6041_ext_link_cleanup,
+						  dcp),
+			0);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level,
+				   dcp_t6041_ext_link_hpd_stub);
+	kunit_activate_static_stub(test, dcp_dptx_connect,
+				   dcp_t6041_ext_link_connect_stub);
+
+	/* 1. Yielded hybrid with HDMI HPD high must stay disconnected. */
+	ctx->hpd_level = 1;
+	WRITE_ONCE(dcp->hdmi_yielded, true);
+	dcp_start_desktop_ext_link(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->mux_select_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->phy, typec_phy);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp->xbar), NULL);
+
+	/* 2. Unyielded hybrid with HDMI HPD low or unreadable must not connect. */
+	WRITE_ONCE(dcp->hdmi_yielded, false);
+	ctx->hpd_level = 0;
+	dcp_start_desktop_ext_link(dcp);
+	ctx->hpd_level = -EIO;
+	dcp_start_desktop_ext_link(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->mux_select_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
+
+	/* 3. Mux selection failure aborts before DPTX connect. */
+	ctx->hpd_level = 1;
+	ctx->mux_ret = -EIO;
+	dcp_start_desktop_ext_link(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->mux_select_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
+
+	/* 4. Unyielded hybrid with HDMI HPD high selects fixed leg and connects port 0. */
+	ctx->mux_ret = 0;
+	dcp_start_desktop_ext_link(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->mux_select_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->last_connect_port, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->connect_saw_fixed_leg);
+	KUNIT_EXPECT_TRUE(test, dcp->fixed_route_selected);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->phy, fixed_phy);
+	KUNIT_EXPECT_EQ(test, dcp->dptx_phy, 3U);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp->xbar), dcp->fixed_xbar);
+
+	/* 5. Active Type-C route connects directly without touching fixed HDMI mux. */
+	dcp_t6041_ext_link_cleanup(dcp);
+	dcp->phy = typec_phy;
+	dcp->dptx_phy = 1;
+	dcp->xbar = typec_xbar;
+	WRITE_ONCE(dcp->active_typec_route, typec_route);
+	WRITE_ONCE(dcp->hdmi_yielded, true);
+	ctx->connect_calls = 0;
+	ctx->mux_select_calls = 0;
+	dcp_start_desktop_ext_link(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->mux_select_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->fixed_route_selected);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->phy, typec_phy);
+	KUNIT_EXPECT_EQ(test, dcp->dptx_phy, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp->xbar), typec_xbar);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
 	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
@@ -1229,6 +1420,7 @@ static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_start_internal_hw_resets_opaque_x),
 	KUNIT_CASE(dcp_t6041_wake_error_starts_externals),
 	KUNIT_CASE(dcp_t6041_refused_sleep_starts_externals),
+	KUNIT_CASE(dcp_t6041_desktop_ext_link_hybrid_hdmi),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_t6041_cold_hib_restores_boot_ps),
 #endif
